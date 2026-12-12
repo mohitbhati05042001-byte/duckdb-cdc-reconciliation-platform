@@ -1,0 +1,5 @@
+# Pinned runtime + test dependencies (local autonomous mode).
+# Installed automatically by START_HERE.bat / scripts/bootstrap.ps1.
+duckdb==2.0.1
+pytest==9.2.0
+pytest-cov==7.1.0

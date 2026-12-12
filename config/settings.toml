@@ -1,0 +1,28 @@
+# Local configuration for the Data Quality & CDC platform.
+# Every value can be overridden with an environment variable (see src/dq_platform/config.py).
+
+[project]
+seed = 42
+records_per_source = 1000
+
+[database]
+path = "data/db/customer360.duckdb"
+memory_limit = "1GB"
+threads = 4
+
+[quality]
+# A batch is blocked from publishing when the ratio of critically-invalid
+# records is above this threshold (see docs/data_quality_rules.md).
+max_critical_ratio = 0.50
+penalty_critical = 1.00
+penalty_warning = 0.50
+penalty_informational = 0.25
+
+[reconciliation]
+amount_tolerance = 0.01
+
+[paths]
+raw_data = "data/raw"
+reports = "data/reports"
+dashboard = "dashboard"
+logs = "logs"
