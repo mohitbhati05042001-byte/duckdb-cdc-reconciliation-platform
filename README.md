@@ -33,35 +33,58 @@ This platform makes the data **clean, reliable and traceable**:
 * every change is captured and historical values are preserved,
 * every pipeline action is audited.
 
+## Technical objectives
+
+1. Ingest three heterogeneous customer sources idempotently and preserve the raw payload.
+2. Detect, classify, score and quarantine data quality defects instead of dropping records.
+3. Resolve the same customer across systems deterministically and traceably.
+4. Prove source-to-target correctness with reconciliation (counts, keys, fields, aggregates, schema).
+5. Capture INSERT/UPDATE/DELETE changes and apply them safely and repeatably.
+6. Preserve full customer history with SCD Type 2 while keeping exactly one current version.
+7. Publish a unified Customer 360 mart and an observability dashboard.
+8. Demonstrate genuine Snowflake concepts (Streams, Tasks, MERGE) without requiring an account.
+9. Prove all of the above with automated tests, including idempotency and failure scenarios.
+
+## Disclosures
+
+To keep the documentation accurate:
+
+* All customer data is **synthetic** and generated locally with a fixed seed.
+* The local CDC implementation is **snapshot-based** (diffing full source snapshots), not a
+  database transaction log.
+* The Snowflake package uses **genuine Snowflake Streams and Tasks** SQL, but it has been
+  **syntax-reviewed against official documentation and NOT live-executed**.
+* **Live Snowflake connectivity has not been tested** - it requires an authenticated account.
+* The dashboard is a **statically generated snapshot** refreshed by re-running the pipeline.
+* No production deployment or real-world benchmark is claimed.
+
 ## Architecture
 
+Mermaid view (renders on GitHub):
+
+```mermaid
+flowchart TD
+    A[CRM CSV] --> D[Python ingestion<br/>idempotent + schema drift audit]
+    B[Billing CSV] --> D
+    C[Support CSV] --> D
+    D --> E[BRONZE<br/>raw VARCHAR + _raw_row JSON]
+    E --> F[Data quality engine<br/>18 rules / severity / score]
+    F -->|clean or warning| G[SILVER<br/>current trusted state]
+    F -->|critical| H[QUARANTINE<br/>raw record retained]
+    G --> I[CDC processing<br/>snapshot diff to INSERT/UPDATE/DELETE]
+    I --> J[Identity resolution<br/>email → CRM ref → unique phone]
+    J --> K[Reconciliation<br/>counts, keys, fields, duplicates, aggregates, schema]
+    K --> L[SCD Type 2<br/>versioned customer dimension]
+    L --> M[GOLD Customer 360]
+    M --> N[Audit & observability]
+    N --> O[Self-contained HTML dashboard]
 ```
- CRM CSV        Billing CSV      Support CSV        (deterministic synthetic snapshots)
-    |               |                |
-    +---------------+----------------+
-                    v
-            PYTHON INGESTION           idempotent, schema validation, audit
-                    v
-            BRONZE (DuckDB)            raw VARCHAR snapshots + _raw_row JSON
-                    v
-            DATA QUALITY ENGINE        18 rules, CRITICAL/WARNING/INFO, quality score
-              /              \
-             v                v
-       SILVER            QUARANTINE        bad records retained with reasons
-             v
-       CDC PROCESSING                 snapshot diff -> INSERT/UPDATE/DELETE events
-             v
-       IDENTITY RESOLUTION            email -> CRM reference -> unique phone
-             v
-       RECONCILIATION                 counts, PK sets, fields, duplicates, aggregates, schema
-             v
-       SCD TYPE 2                     versioned customer dimension, idempotent hashes
-             v
-       GOLD CUSTOMER 360              unified customer mart
-             v
-       AUDIT & OBSERVABILITY          pipeline/stage/ingestion/quality/CDC/SCD2 audit
-             v
-       LOCAL HTML DASHBOARD           self-contained, no CDN, no login
+
+The same flow in text:
+
+```
+sources -> ingestion -> bronze -> quality (+ quarantine) -> silver -> CDC
+        -> identity -> reconciliation -> SCD2 -> gold -> audit -> dashboard
 ```
 
 ## Technology stack
@@ -75,6 +98,44 @@ This platform makes the data **clean, reliable and traceable**:
 | Testing | pytest + pytest-cov |
 | UI | Generated HTML/CSS/vanilla JavaScript |
 | VCS | Git |
+
+### Python components
+
+| Module (`src/dq_platform`) | Purpose |
+| --- | --- |
+| `config.py` | Settings, source schemas, environment overrides |
+| `db.py` | DuckDB connection, resource limits, transactions, schema bootstrap |
+| `generator.py` | Deterministic synthetic data and five CDC batches |
+| `ingestion.py` | Idempotent CSV ingestion, schema drift detection, ingestion audit |
+| `quality.py` | Rule registry, 18 checks, scoring, quarantine, quality gate |
+| `identity.py` | Union-find identity resolution and mapping history |
+| `reconciliation.py` | Source-to-target measurement and row-level evidence |
+| `cdc.py` | Snapshot diff, event log, transactional apply |
+| `scd2.py` | SCD Type 2 versioning, tombstones, invariants |
+| `customer360.py` | Gold unified customer mart |
+| `audit.py` | Pipeline/stage/failure audit and structured logging |
+| `dashboard.py` | Self-contained HTML dashboard |
+| `pipeline.py` | Orchestration, reset safety, run summary |
+| `reporting.py` | Final verification report |
+| `cli.py` | Cross-platform command line (`python -m dq_platform.cli`) |
+
+### SQL scripts and their purposes
+
+Local SQL lives in `src/dq_platform/sql/local_schema.sql` (all DuckDB schemas, tables and views).
+The optional Snowflake package contains:
+
+| Script | Purpose |
+| --- | --- |
+| `snowflake/01_create_database.sql` | Database + low-cost warehouse recommendation |
+| `snowflake/02_create_schemas.sql` | RAW, STAGING, CORE, MART, QUALITY, QUARANTINE, AUDIT |
+| `snowflake/03_create_tables.sql` | Tables and identity/canonical helper views |
+| `snowflake/04_create_streams.sql` | Genuine Snowflake Streams |
+| `snowflake/05_create_tasks.sql` | Task graph (schedule, `WHEN` stream has data, `AFTER` chain) |
+| `snowflake/06_cdc_processing.sql` | MERGE CDC for stream INSERT/UPDATE/DELETE rows |
+| `snowflake/07_scd_type2.sql` | SCD2 procedure with tombstones |
+| `snowflake/08_data_quality.sql` | Quality rules, summary, gate, quarantine procedure |
+| `snowflake/09_reconciliation.sql` | Source vs target reconciliation procedure |
+| `snowflake/10_analytics_views.sql` | Customer 360, quality, reconciliation, SCD2, source-health views |
 
 ## Source systems
 
@@ -115,6 +176,18 @@ unexpected `loyalty_tier` column in batch 5.
    fields, plus billing and support metrics.
 8. **Audit & dashboard** - every stage is timed and recorded; the dashboard is rendered from
    real database queries.
+
+### DuckDB implementation
+
+DuckDB is an embedded analytical database, so the whole platform runs in one Python process
+with a persistent file (`data/db/customer360.duckdb`):
+
+* schemas `bronze`, `quality`, `quarantine`, `silver`, `gold`, `reconciliation`, `audit`;
+* CSV files are read in Python and loaded into text columns with a JSON copy of the raw row;
+* set-based SQL handles joins, windows, aggregations, reconciliation and gold views;
+* transactions guard ingestion, CDC application, SCD2 versioning and mart rebuilds;
+* the connection is limited to `memory_limit = 1GB` and 4 threads by default;
+* no server, Docker container or background service is required.
 
 ## Quality framework
 
@@ -166,6 +239,31 @@ runs create nothing; deleting all source records creates a tombstone; a returnin
 a new active version. The demo customer `CRM-000008` changes email and city in batch 3 and both
 versions remain queryable.
 
+The local implementation uses a Python/SQL change-wise comparison and version inserts. The
+Snowflake package implements the same pattern with **MERGE CDC** into `CORE.CUSTOMER` and a
+MERGE (expire) + INSERT (new version) procedure for SCD2, with record hashes making it
+idempotent.
+
+## Streams and Tasks (Snowflake Mode B)
+
+A Snowflake **Stream** tracks table changes using table versioning and exposes
+`METADATA$ACTION`, `METADATA$ISUPDATE` and `METADATA$ROW_ID`: an UPDATE appears as a DELETE row
+plus an INSERT row (both `ISUPDATE = TRUE`), while a physical DELETE has `ISUPDATE = FALSE`.
+A Snowflake **Task** runs SQL on a schedule (`SCHEDULE = '5 MINUTE'`) or after another task
+(`AFTER`), forming a DAG. The package conditionally runs only when a stream has data:
+
+```sql
+CREATE TASK STAGING.TASK_CDC_CRM
+  WAREHOUSE = DQ_PLATFORM_WH
+  SCHEDULE = '5 MINUTE'
+  WHEN SYSTEM$STREAM_HAS_DATA('RAW.CRM_STREAM')
+AS
+  MERGE INTO CORE.CUSTOMER t USING (SELECT * FROM RAW.CRM_STREAM) s ...
+```
+
+Tasks are created suspended; nothing runs until an operator resumes them. This is documented in
+`snowflake/README.md` and `docs/cdc_explanation.md`.
+
 ## Audit & observability
 
 `audit.pipeline_runs`, `audit.pipeline_stage_runs`, `audit.failed_executions`,
@@ -185,6 +283,14 @@ self-contained (no CDN) and refreshable. Open it with:
 ```
 
 ## Installation and execution
+
+### Prerequisites
+
+* Windows 10/11 (the one-click scripts are PowerShell-based) or any OS for the Python CLI.
+* Python 3.10+ **or** [uv](https://docs.astral.sh/uv/) (the scripts prefer `uv` when present).
+* ~150 MB free disk for the virtual environment and generated data.
+* Internet access only for the first dependency installation; afterwards everything is offline.
+* No database server, Docker, Snowflake account or credentials.
 
 ### One click (Windows)
 
@@ -217,6 +323,23 @@ python -m dq_platform.cli reset --yes        # delete ONLY project-generated sta
 Helper scripts: `scripts/bootstrap.ps1`, `scripts/run_pipeline.ps1`,
 `scripts/run_tests.ps1`, `scripts/run_full_demo.ps1`.
 
+## Expected outputs
+
+After a successful run:
+
+| Artifact | Location |
+| --- | --- |
+| DuckDB database with all layers | `data/db/customer360.duckdb` |
+| Deterministic source snapshots + manifest | `data/raw/<batch>/<source>.csv`, `data/raw/manifest.json` |
+| Latest run summary (JSON) | `data/reports/latest_run.json` |
+| Final verification report | `data/reports/final_verification_report.md` |
+| Test + coverage artifacts | `data/reports/junit.xml`, `data/reports/coverage.xml` |
+| Dashboard (offline) | `dashboard/index.html`, `dashboard/dashboard_data.json` |
+| Structured logs | `logs/pipeline.log` |
+
+Console summary includes the run status, ingested records, quality score, valid/invalid counts,
+reconciliation status, CDC event counts, SCD2 versions and Customer 360 row count.
+
 ## Testing
 
 ```powershell
@@ -236,6 +359,12 @@ and analytics views. **They have not been executed against a live Snowflake acco
 requires an authenticated account, which this project intentionally never asks for. The local
 project is complete without Mode B.
 
+**Integration requirements for Mode B:** an authenticated Snowflake account; a role that can
+create databases, schemas, tables, streams, tasks and procedures (e.g. `SYSADMIN`); a warehouse
+(X-SMALL with 60-second auto-suspend is recommended); and a way to load the generated CSVs into
+the RAW tables (SnowSQL `PUT` + `COPY INTO`, or INSERT statements). No credentials are stored in
+this repository.
+
 ## Local vs cloud
 
 | | Local (default) | Snowflake (optional) |
@@ -244,6 +373,17 @@ project is complete without Mode B.
 | CDC | Snapshot diff in Python/SQL | Native Streams + Tasks |
 | Credentials | None | Account authentication required |
 | Tested here | Yes (127 tests) | **No** - SQL only, not live-verified |
+
+## Future enhancements
+
+* Live Snowflake deployment test in an account (validate Streams/Tasks end to end).
+* Log-based CDC for the local engine (e.g. reading a source change log instead of snapshots).
+* dbt models on top of the DuckDB/Snowflake layers for lineage and documentation.
+* Fuzzy/probabilistic identity matching with confidence scores and a stewardship review queue.
+* Incremental SCD2 processing with event-level timestamps instead of batch-level versions.
+* Dashboard served from a small local HTTP API so it can refresh data without a pipeline rerun.
+* GitHub Actions CI (a workflow is included for tests; Snowflake integration is intentionally
+  not tested there).
 
 ## Limitations
 
@@ -260,20 +400,46 @@ project is complete without Mode B.
 See `docs/troubleshooting.md` for Python detection, PowerShell execution policy, locked database
 files, failed dependencies and reset instructions.
 
+## License
+
+Released under the [MIT License](LICENSE).
+
+Contributions are welcome - see [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ---
 
 Project layout:
 
 ```
-START_HERE.bat            one-click demo
-config/settings.toml      configurable seed, size, memory, thresholds
-src/dq_platform/          Python package (generator, ingestion, quality, identity,
-                          reconciliation, cdc, scd2, customer360, audit, dashboard,
-                          pipeline, reporting, cli) + SQL schema
-scripts/                  PowerShell automation
-snowflake/                Mode B SQL package (10 scripts + README)
-docs/                     architecture, dictionary, rules, guides
-tests/                    127 pytest tests
-data/                     generated data, DuckDB database, reports (gitignored)
-dashboard/                generated HTML dashboard
+START_HERE.bat              one-click demo (non-destructive)
+pyproject.toml              package metadata, pytest/coverage config
+requirements.txt            pinned local dependencies
+config/settings.toml        seed, dataset size, memory limit, thresholds
+src/dq_platform/
+  __init__.py __main__.py
+  config.py db.py           settings, DuckDB connection/transactions
+  generator.py              deterministic synthetic data + CDC batches
+  ingestion.py              idempotent CSV ingestion + schema drift audit
+  quality.py                rule registry, scoring, quarantine, gate
+  identity.py               cross-source identity resolution
+  reconciliation.py         source-to-target reconciliation
+  cdc.py                    event derivation and transactional apply
+  scd2.py                   SCD Type 2 dimension
+  customer360.py            unified gold mart
+  audit.py                  pipeline/stage/failure audit
+  dashboard.py              self-contained HTML dashboard
+  pipeline.py               orchestration and run summary
+  reporting.py              final verification report
+  cli.py                    command line interface
+  sql/local_schema.sql      complete DuckDB schema
+scripts/                    bootstrap / pipeline / tests / full demo (PowerShell)
+snowflake/                  Mode B: 10 SQL scripts + deployment README
+docs/                       architecture, data dictionary, quality rules,
+                            reconciliation, CDC, SCD2, Snowflake, testing,
+                            troubleshooting, interview guide, verification report
+tests/                      unit/, integration/, failure/ (127 pytest tests)
+data/                       generated raw data, DuckDB database, reports (gitignored)
+dashboard/                  generated HTML dashboard (gitignored)
+logs/                       structured pipeline logs (gitignored)
+.github/workflows/ci.yml    GitHub Actions: run the test suite
 ```
