@@ -1,5 +1,8 @@
 # Multi-Source Data Quality & CDC Reconciliation Platform
 
+[![CI](https://github.com/mohitbhati05042001-byte/duckdb-cdc-reconciliation-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/mohitbhati05042001-byte/duckdb-cdc-reconciliation-platform/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 A complete, locally runnable data engineering portfolio project that ingests customer data
 from three independent source systems (CRM, Billing, Customer Support), validates it against
 18 data quality rules, quarantines unsafe records, resolves customer identities, reconciles
